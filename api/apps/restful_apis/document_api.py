@@ -36,6 +36,7 @@ from api.apps.services.document_api_service import (
     update_document_status_only,
     reset_document_for_reparse,
 )
+from api.apps.services.document_relocate_service import DocumentRelocateError, relocate_document
 from api.db import VALID_FILE_TYPES, FileType
 from api.db.db_models import API4Conversation, DB
 from api.db.services import duplicate_name
@@ -313,6 +314,80 @@ async def update_document(tenant_id, dataset_id, document_id):
         return get_error_data_result(message="Database operation failed")
     renamed_doc = map_doc_keys(doc)
     return get_result(data=renamed_doc)
+
+
+@manager.route("/datasets/<dataset_id>/documents/<document_id>/relocate", methods=["POST"])  # noqa: F821
+@login_required
+@add_tenant_id_to_kwargs
+async def relocate_document_to_dataset(tenant_id, dataset_id, document_id):
+    """
+    Move a document to another dataset without re-parsing.
+    ---
+    tags:
+      - Documents
+    security:
+      - ApiKeyAuth: []
+    parameters:
+      - in: path
+        name: dataset_id
+        type: string
+        required: true
+        description: ID of the source dataset.
+      - in: path
+        name: document_id
+        type: string
+        required: true
+        description: ID of the document to relocate.
+      - in: header
+        name: Authorization
+        type: string
+        required: true
+        description: Bearer token for authentication.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - target_dataset_id
+            properties:
+              target_dataset_id:
+                type: string
+                description: ID of the destination dataset.
+    responses:
+      200:
+        description: Document relocated successfully.
+    """
+    req = await get_request_json()
+    if not isinstance(req, dict):
+        return get_error_data_result(message="`target_dataset_id` is required.")
+    target_dataset_id = (req.get("target_dataset_id") or "").strip()
+    if not target_dataset_id:
+        return get_error_data_result(message="`target_dataset_id` is required.")
+    if not KnowledgebaseService.accessible(kb_id=dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=msg.dataset.not_owned, id=dataset_id)
+    if not KnowledgebaseService.accessible(kb_id=target_dataset_id, user_id=tenant_id):
+        return get_error_data_result(message=msg.dataset.not_owned, id=target_dataset_id)
+
+    ok, source_kb = KnowledgebaseService.get_by_id(dataset_id)
+    if not ok:
+        return get_error_data_result(message=msg.dataset.not_found, id=dataset_id)
+    ok, target_kb = KnowledgebaseService.get_by_id(target_dataset_id)
+    if not ok:
+        return get_error_data_result(message=msg.dataset.not_found, id=target_dataset_id)
+
+    docs = DocumentService.query(kb_id=dataset_id, id=document_id)
+    if not docs:
+        return get_error_data_result(message=msg.dataset.document_not_owned)
+
+    try:
+        moved = await thread_pool_exec_long_time(relocate_document, docs[0], source_kb, target_kb, tenant_id)
+    except DocumentRelocateError as e:
+        return get_error_data_result(message=str(e))
+    except Exception as e:
+        return server_error_response(e)
+    return get_result(data=map_doc_keys(moved))
 
 
 @manager.route("/datasets/<dataset_id>/metadata/summary", methods=["GET"])  # noqa: F821
